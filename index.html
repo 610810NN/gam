@@ -1,0 +1,666 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>赛博养狗 · 透明绘制 + 真联机 + 本地保存</title>
+    <!-- MQTT (WebSocket) 和 QR 码生成库 -->
+    <script src="https://unpkg.com/mqtt@5.0.0/dist/mqtt.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
+    <style>
+        * { box-sizing: border-box; font-family: 'Segoe UI', Roboto, sans-serif; user-select: none; }
+        body { background: #1a332b; min-height: 100vh; display: flex; justify-content: center; align-items: center; margin: 0; padding: 16px; }
+        .game-container { max-width: 1300px; width: 100%; background: #6b8c7b; border-radius: 40px 40px 24px 24px; box-shadow: 0 20px 30px rgba(0,0,0,0.6); padding: 24px; border: 4px solid #4a6659; }
+        .world-panel { background: #90b29d; border-radius: 32px; padding: 20px; border: 3px solid #5e7b6b; box-shadow: inset 0 2px 8px #c0ddcf; }
+        canvas { display: block; margin: 0 auto; width: 100%; height: auto; background: #b8dac2; border-radius: 28px; border: 5px solid #4d705f; cursor: crosshair; box-shadow: 0 0 0 2px #2e4b3d; }
+        .control-bar { display: flex; flex-wrap: wrap; gap: 20px; margin-top: 24px; background: #ecf5ef; border-radius: 60px; padding: 20px 30px; border: 3px solid #517160; }
+        .diy-section { flex: 2; min-width: 280px; background: #d2e4d9; border-radius: 48px; padding: 16px 22px; border: 2px solid #608a74; }
+        .diy-section h3 { margin: 0 0 12px 0; color: #1d3d2f; display: flex; align-items: center; gap: 8px; }
+        .paint-area { display: flex; flex-wrap: wrap; gap: 20px; align-items: center; }
+        .paint-canvas-box { background: #b0c8b8; padding: 15px; border-radius: 30px; border: 3px solid #4f7a63; }
+        #paintCanvas { width: 120px; height: 120px; image-rendering: pixelated; background: transparent; border-radius: 20px; border: 4px solid #3c604b; cursor: crosshair; }
+        .paint-tools { display: flex; flex-direction: column; gap: 12px; }
+        .paint-tools button { background: #ffcf9a; border: none; border-radius: 40px; padding: 10px 16px; font-weight: 600; border-bottom: 4px solid #a6632b; cursor: pointer; }
+        .paint-tools input[type="color"] { width: 60px; height: 50px; border-radius: 30px; border: 2px solid #3e6d55; }
+        .action-section { flex: 3; display: flex; flex-wrap: wrap; gap: 20px; align-items: center; justify-content: space-between; }
+        .feed-area { background: #c2d9cb; border-radius: 48px; padding: 16px 24px; border: 2px solid #5f8d76; min-width: 220px; }
+        .feed-stats { display: flex; gap: 16px; font-weight: 600; color: #123127; margin-bottom: 12px; flex-wrap: wrap; }
+        .button-primary { background: #ffb347; border: none; border-radius: 60px; padding: 12px 28px; font-weight: 700; font-size: 1.2rem; color: #2d4a36; border-bottom: 5px solid #a65d1e; cursor: pointer; box-shadow: 0 5px 0 #6b4220; transition: 0.1s; }
+        .button-primary:active { transform: translateY(4px); border-bottom-width: 2px; }
+        .button-secondary { background: #b3cfc2; border: 3px solid #4f7b64; border-radius: 40px; padding: 8px 20px; font-weight: 600; color: #173b29; cursor: pointer; }
+        .interact-bar { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+        .info-badge { background: #416d58; color: #f3ffe0; border-radius: 40px; padding: 8px 18px; font-weight: 600; display: inline-flex; align-items: center; gap: 8px; }
+        .friend-panel { background: #d5e8dd; border-radius: 32px; padding: 16px 24px; margin-top: 16px; border: 2px solid #4d886b; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+        .room-bar { display: flex; gap: 15px; align-items: center; background: #b7d5c4; border-radius: 40px; padding: 8px 24px; }
+        #qrcodeCanvas { width: 70px; height: 70px; background: white; border-radius: 16px; padding: 5px; }
+        .cool-down { color: #aa4b1d; font-weight: bold; }
+        .selected-dog { background: #c3b28a; border-radius: 32px; padding: 8px 22px; border: 2px solid #a4814e; }
+        .dog-emoji { font-size: 1.8rem; }
+        #paintCanvas { touch-action: none; background: transparent; } 
+        .network-warning { background: #fbe9d2; border-radius: 30px; padding: 5px 20px; color: #723b1a; font-size: 0.9rem; margin-top: 8px; }
+    </style>
+</head>
+<body>
+<div class="game-container">
+    <!-- 房间信息栏 + 二维码 -->
+    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; background: #577b67; border-radius: 50px; padding: 8px 24px;">
+        <div class="room-bar">
+            <span>🚪 房间号: <strong id="roomIdDisplay"></strong></span>
+            <button class="button-secondary" id="copyRoomBtn">📋 复制链接</button>
+            <button class="button-secondary" id="newRoomBtn">🔄 新房间</button>
+        </div>
+        <div style="display: flex; gap: 10px; align-items: center;">
+            <canvas id="qrcodeCanvas" width="70" height="70"></canvas>
+            <span style="color:#e9ffe3;">📱 好友扫码进同屋</span>
+        </div>
+    </div>
+
+    <!-- 世界画布 -->
+    <div class="world-panel">
+        <canvas id="gameCanvas" width="900" height="450"></canvas>
+    </div>
+
+    <!-- 控制栏: 绘制DIY + 喂养/互动 -->
+    <div class="control-bar">
+        <div class="diy-section">
+            <h3><span class="dog-emoji">🎨</span> 鼠标绘制你的小狗 (透明背景)</h3>
+            <div class="paint-area">
+                <div class="paint-canvas-box">
+                    <canvas id="paintCanvas" width="64" height="64"></canvas>
+                </div>
+                <div class="paint-tools">
+                    <input type="color" id="paintColor" value="#8B5A2B">
+                    <button id="clearPaintBtn">🧽 清空画板</button>
+                    <button id="saveDogBtn">✅ 保存 & 生成小狗</button>
+                </div>
+            </div>
+            <div style="margin-top: 12px; font-size:0.9rem;">✏️ 按住左键绘制, 粗细8px, 背景透明</div>
+        </div>
+
+        <div class="action-section">
+            <!-- 喂养模块 -->
+            <div class="feed-area">
+                <div class="feed-stats">
+                    <span>🍖 喂食 <span id="feedCountDisplay">0</span> 次</span>
+                    <span>📏 体积 <span id="sizeDisplay">1.0</span></span>
+                </div>
+                <div style="display: flex; gap: 10px; align-items: center;">
+                    <button class="button-primary" id="feedBtn">🍲 喂食 (4h冷却)</button>
+                    <span id="cooldownMsg" class="cool-down">⚡ 现在可喂</span>
+                </div>
+                <div style="margin-top: 8px;">⏳ 下次长大: 还需 <span id="nextGoal">3</span> 次喂食</div>
+            </div>
+
+            <!-- 互动模块 -->
+            <div style="display: flex; flex-direction: column; gap: 10px;">
+                <button class="button-secondary" id="petSelfBtn">🤚 抚摸自己的狗</button>
+                <div class="interact-bar">
+                    <button class="button-secondary" id="friendBtn" disabled>➕ 加好友</button>
+                    <button class="button-secondary" id="playTogetherBtn" disabled>🎾 一起遛狗</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 联机狗友栏 -->
+    <div class="friend-panel">
+        <span style="font-weight: 700;">🌐 在线 <span id="onlineCount">0</span> 人 (含自己)</span>
+        <span id="selectedDogInfo" class="selected-dog">👆 点击画布里的小狗选中</span>
+        <span>🐕 场景: 联机公园  🌸🌿🏡</span>
+    </div>
+    <div class="network-warning" id="networkWarning" style="display: none;">
+        ⚠️ 您正在使用本地文件访问，好友无法通过此链接联机。请将文件部署到服务器。
+    </div>
+</div>
+
+<script>
+(function() {
+    // ---------- 检测协议 ----------
+    if (window.location.protocol === 'file:') {
+        document.getElementById('networkWarning').style.display = 'block';
+    }
+
+    // ---------- 配置与全局变量 ----------
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const paintCanvas = document.getElementById('paintCanvas');
+    const paintCtx = paintCanvas.getContext('2d');
+    const width = canvas.width, height = canvas.height;
+    const PAINT_SIZE = 64;
+
+    // 初始化画板为透明背景
+    paintCtx.clearRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+    paintCtx.strokeStyle = '#888';
+    paintCtx.lineWidth = 1;
+    paintCtx.setLineDash([2, 2]);
+    paintCtx.strokeRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+    paintCtx.setLineDash([]);
+
+    // 当前绘制颜色
+    let currentColor = '#8B5A2B';
+    document.getElementById('paintColor').addEventListener('input', (e) => { currentColor = e.target.value; });
+
+    // 绘制状态
+    let painting = false;
+    paintCanvas.addEventListener('mousedown', (e) => { painting = true; drawOnPaint(e); });
+    paintCanvas.addEventListener('mousemove', (e) => { if (painting) drawOnPaint(e); });
+    paintCanvas.addEventListener('mouseup', () => { painting = false; });
+    paintCanvas.addEventListener('mouseleave', () => { painting = false; });
+
+    function drawOnPaint(e) {
+        const rect = paintCanvas.getBoundingClientRect();
+        const scale = PAINT_SIZE / rect.width;
+        const x = Math.floor((e.clientX - rect.left) * scale);
+        const y = Math.floor((e.clientY - rect.top) * scale);
+        if (x < 0 || y < 0 || x >= PAINT_SIZE || y >= PAINT_SIZE) return;
+        paintCtx.fillStyle = currentColor;
+        paintCtx.beginPath();
+        paintCtx.arc(x, y, 4, 0, 2*Math.PI);
+        paintCtx.fill();
+    }
+
+    document.getElementById('clearPaintBtn').addEventListener('click', () => {
+        paintCtx.clearRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+        paintCtx.strokeStyle = '#888';
+        paintCtx.lineWidth = 1;
+        paintCtx.setLineDash([2, 2]);
+        paintCtx.strokeRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+        paintCtx.setLineDash([]);
+    });
+
+    // ---------- 房间 / MQTT / 唯一ID ----------
+    const clientId = 'client_' + Math.random().toString(36).substring(2, 10) + Date.now();
+    let roomId = new URLSearchParams(location.search).get('room') || 'default_park';
+    let mqttClient = null;
+
+    document.getElementById('roomIdDisplay').innerText = roomId;
+
+    // 生成二维码
+    function generateQR() {
+        const qr = qrcode(0, 'M');
+        qr.addData(window.location.href.split('?')[0] + '?room=' + encodeURIComponent(roomId));
+        qr.make();
+        const qrCanvas = document.getElementById('qrcodeCanvas');
+        const size = qr.getModuleCount();
+        const cellSize = 5;
+        qrCanvas.width = size * cellSize;
+        qrCanvas.height = size * cellSize;
+        const qctx = qrCanvas.getContext('2d');
+        for (let row = 0; row < size; row++) {
+            for (let col = 0; col < size; col++) {
+                qctx.fillStyle = qr.isDark(row, col) ? '#000' : '#fff';
+                qctx.fillRect(col * cellSize, row * cellSize, cellSize, cellSize);
+            }
+        }
+    }
+    generateQR();
+
+    document.getElementById('copyRoomBtn').addEventListener('click', () => {
+        const link = window.location.href.split('?')[0] + '?room=' + encodeURIComponent(roomId);
+        navigator.clipboard.writeText(link).then(() => alert('链接已复制，分享给好友即可同屋'));
+    });
+
+    document.getElementById('newRoomBtn').addEventListener('click', () => {
+        const newRoom = prompt('输入新房间名(英文/数字)', 'room' + Math.floor(Math.random()*1000));
+        if (newRoom) window.location.href = window.location.pathname + '?room=' + encodeURIComponent(newRoom);
+    });
+
+    // ---------- 玩家数据 ----------
+    let myDogImage = null;
+    let myDogImageBase64 = '';
+
+    // 默认玩家数据
+    const defaultPlayer = {
+        id: clientId,
+        name: '我',
+        x: 400, y: 220,
+        targetX: 400, targetY: 220,
+        dog: {
+            feedCount: 0,
+            growthStage: 0,
+            sizeMultiplier: 1.0,
+            lastFeedTime: 0,
+            intimacy: 0
+        },
+        thresholds: [3, 13, 33, 53, 83, 123]
+    };
+
+    // 从localStorage读取保存的数据，若无则使用默认
+    let player;
+    const savedData = localStorage.getItem('cyberDog_playerData');
+    if (savedData) {
+        try {
+            const parsed = JSON.parse(savedData);
+            // 合并默认值，确保结构完整
+            player = {
+                ...defaultPlayer,
+                ...parsed,
+                dog: { ...defaultPlayer.dog, ...parsed.dog }
+            };
+            // 恢复上次的位置目标
+            player.targetX = player.x;
+            player.targetY = player.y;
+            // 恢复图像Base64
+            if (parsed.dogImageBase64) {
+                myDogImageBase64 = parsed.dogImageBase64;
+                const img = new Image();
+                img.src = myDogImageBase64;
+                img.onload = () => { myDogImage = img; };
+            }
+        } catch (e) {
+            console.warn('读取保存数据失败', e);
+            player = { ...defaultPlayer };
+        }
+    } else {
+        player = { ...defaultPlayer };
+    }
+
+    // 保存函数
+    function savePlayerData() {
+        const dataToSave = {
+            ...player,
+            dogImageBase64: myDogImageBase64 // 保存图像数据
+        };
+        // 移除可能循环引用的字段
+        delete dataToSave.id; // id每次重新生成
+        delete dataToSave.thresholds; // 阈值是固定的，不必保存
+        try {
+            localStorage.setItem('cyberDog_playerData', JSON.stringify(dataToSave));
+        } catch (e) {
+            console.warn('保存失败，可能数据过大', e);
+        }
+    }
+
+    // 其他玩家数据
+    const otherDogsMap = new Map(); 
+    let selectedOtherId = null;
+
+    // DOM 元素
+    const feedCountSpan = document.getElementById('feedCountDisplay');
+    const sizeSpan = document.getElementById('sizeDisplay');
+    const nextGoalSpan = document.getElementById('nextGoal');
+    const cooldownMsg = document.getElementById('cooldownMsg');
+    const feedBtn = document.getElementById('feedBtn');
+    const petSelfBtn = document.getElementById('petSelfBtn');
+    const friendBtn = document.getElementById('friendBtn');
+    const playBtn = document.getElementById('playTogetherBtn');
+    const selectedDogInfo = document.getElementById('selectedDogInfo');
+    const onlineCountSpan = document.getElementById('onlineCount');
+
+    // 更新UI
+    function updateGrowthTarget() {
+        const feed = player.dog.feedCount;
+        const th = player.thresholds;
+        let next = th.find(t => t > feed);
+        nextGoalSpan.innerText = (next !== undefined) ? (next - feed) : 'MAX';
+    }
+    function updateSizeDisplay() {
+        sizeSpan.innerText = player.dog.sizeMultiplier.toFixed(1);
+        feedCountSpan.innerText = player.dog.feedCount;
+        updateGrowthTarget();
+    }
+    updateSizeDisplay();
+
+    // 喂食冷却 (演示改为10秒)
+    const cooldownMs = 10000;
+    function updateFeedButtonState() {
+        const now = Date.now();
+        if (now - player.dog.lastFeedTime < cooldownMs) {
+            const remainingSec = Math.ceil((cooldownMs - (now - player.dog.lastFeedTime)) / 1000);
+            cooldownMsg.innerText = `⏳ 冷却 ${remainingSec}s`;
+            feedBtn.disabled = true;
+        } else {
+            cooldownMsg.innerText = '✅ 现在可喂';
+            feedBtn.disabled = false;
+        }
+    }
+    setInterval(updateFeedButtonState, 300);
+
+    // 保存绘制的小狗
+    document.getElementById('saveDogBtn').addEventListener('click', () => {
+        const base64 = paintCanvas.toDataURL('image/png');
+        myDogImageBase64 = base64;
+        const img = new Image();
+        img.src = base64;
+        img.onload = () => {
+            myDogImage = img;
+            savePlayerData(); // 保存到localStorage
+            if (mqttClient) {
+                mqttClient.publish(`room/${roomId}/image/${clientId}`, base64, { qos: 0, retain: false });
+            }
+            alert('小狗绘制已保存 (背景透明)！');
+        };
+    });
+
+    // ---------- MQTT 连接与同步 ----------
+    const broker = 'wss://test.mosquitto.org:8081';
+    mqttClient = mqtt.connect(broker, { clientId: clientId, clean: true });
+
+    mqttClient.on('connect', () => {
+        console.log('MQTT connected');
+        mqttClient.subscribe(`room/${roomId}/pos/+`);
+        mqttClient.subscribe(`room/${roomId}/image/+`);
+        mqttClient.subscribe(`room/${roomId}/feed/+`);
+        publishMyPos();
+        if (myDogImageBase64) {
+            mqttClient.publish(`room/${roomId}/image/${clientId}`, myDogImageBase64);
+        }
+    });
+
+    setInterval(() => {
+        if (mqttClient && mqttClient.connected) {
+            publishMyPos();
+        }
+    }, 500);
+
+    function publishMyPos() {
+        const posMsg = JSON.stringify({ 
+            x: player.x, y: player.y, 
+            name: '我', 
+            feedCount: player.dog.feedCount, 
+            stage: player.dog.growthStage, 
+            size: player.dog.sizeMultiplier 
+        });
+        mqttClient.publish(`room/${roomId}/pos/${clientId}`, posMsg, { qos: 0, retain: false });
+    }
+
+    mqttClient.on('message', (topic, message) => {
+        const parts = topic.split('/');
+        if (parts.length !== 4) return;
+        const room = parts[1];
+        const type = parts[2];
+        const fromId = parts[3];
+        if (fromId === clientId) return;
+
+        if (type === 'pos') {
+            try {
+                const data = JSON.parse(message.toString());
+                let dog = otherDogsMap.get(fromId);
+                if (!dog) {
+                    dog = { 
+                        id: fromId, 
+                        name: data.name || '狗友' + fromId.substring(0,4), 
+                        x: data.x, y: data.y, 
+                        dog: { 
+                            feedCount: data.feedCount, 
+                            growthStage: data.stage, 
+                            sizeMultiplier: data.size, 
+                            imageElement: null, 
+                            imageBase64: null 
+                        }, 
+                        lastSeen: Date.now() 
+                    };
+                    otherDogsMap.set(fromId, dog);
+                } else {
+                    dog.x = data.x;
+                    dog.y = data.y;
+                    dog.dog.feedCount = data.feedCount;
+                    dog.dog.growthStage = data.stage;
+                    dog.dog.sizeMultiplier = data.size;
+                    dog.lastSeen = Date.now();
+                }
+            } catch (e) {}
+        } else if (type === 'image') {
+            const base64 = message.toString();
+            let dog = otherDogsMap.get(fromId);
+            if (!dog) {
+                dog = { 
+                    id: fromId, 
+                    name: '狗友' + fromId.substring(0,4), 
+                    x: 200, y: 200, 
+                    dog: { 
+                        feedCount: 0, 
+                        growthStage: 0, 
+                        sizeMultiplier: 1.0, 
+                        imageBase64: base64, 
+                        imageElement: null 
+                    }, 
+                    lastSeen: Date.now() 
+                };
+                otherDogsMap.set(fromId, dog);
+            } else {
+                dog.dog.imageBase64 = base64;
+                dog.lastSeen = Date.now();
+            }
+            const img = new Image();
+            img.src = base64;
+            img.onload = () => {
+                if (dog) dog.dog.imageElement = img;
+            };
+        }
+    });
+
+    // 清理掉线狗
+    setInterval(() => {
+        const now = Date.now();
+        for (let [id, dog] of otherDogsMap.entries()) {
+            if (now - dog.lastSeen > 12000) {
+                otherDogsMap.delete(id);
+            }
+        }
+        onlineCountSpan.innerText = otherDogsMap.size + 1;
+    }, 3000);
+
+    // 喂食逻辑（并保存）
+    feedBtn.addEventListener('click', () => {
+        const now = Date.now();
+        if (now - player.dog.lastFeedTime < cooldownMs) { alert('冷却中'); return; }
+        player.dog.feedCount += 1;
+        player.dog.lastFeedTime = now;
+        let newStage = player.dog.growthStage;
+        for (let i = player.dog.growthStage; i < player.thresholds.length; i++) {
+            if (player.dog.feedCount >= player.thresholds[i]) newStage = i + 1;
+            else break;
+        }
+        if (newStage !== player.dog.growthStage) {
+            player.dog.growthStage = newStage;
+            player.dog.sizeMultiplier = 1 + 0.2 * newStage;
+        }
+        updateSizeDisplay();
+        savePlayerData(); // 保存
+        mqttClient.publish(`room/${roomId}/feed/${clientId}`, JSON.stringify({feed: player.dog.feedCount}));
+        publishMyPos();
+    });
+
+    // 抚摸（并保存）
+    petSelfBtn.addEventListener('click', () => {
+        player.dog.intimacy = Math.min(player.dog.intimacy + 2, 30);
+        savePlayerData();
+        alert(`你抚摸了自己的狗，亲密度+2 (当前${player.dog.intimacy})`);
+    });
+
+    // 画布点击：移动自己/选中他人
+    canvas.addEventListener('click', (e) => {
+        const rect = canvas.getBoundingClientRect();
+        const scaleX = canvas.width / rect.width;
+        const scaleY = canvas.height / rect.height;
+        const mouseX = (e.clientX - rect.left) * scaleX;
+        const mouseY = (e.clientY - rect.top) * scaleY;
+
+        let hitId = null;
+        for (let [id, dog] of otherDogsMap.entries()) {
+            const sizeBase = 18;
+            const r = sizeBase * (dog.dog.sizeMultiplier || 1.0);
+            const dist = Math.hypot(mouseX - dog.x, mouseY - dog.y);
+            if (dist <= r + 10) {
+                hitId = id; break;
+            }
+        }
+        if (hitId) {
+            selectedOtherId = hitId;
+            const dog = otherDogsMap.get(hitId);
+            selectedDogInfo.innerText = `🐕 选中: ${dog.name} (体积 ${dog.dog.sizeMultiplier.toFixed(1)})`;
+            friendBtn.disabled = false;
+            playBtn.disabled = false;
+        } else {
+            player.targetX = Math.min(width - 50, Math.max(50, mouseX));
+            player.targetY = Math.min(height - 60, Math.max(60, mouseY));
+            selectedOtherId = null;
+            selectedDogInfo.innerText = '👆 未选中任何狗';
+            friendBtn.disabled = true;
+            playBtn.disabled = true;
+        }
+        // 移动后保存位置（下次进入时会在该位置附近）
+        player.x = player.targetX;
+        player.y = player.targetY;
+        savePlayerData();
+    });
+
+    friendBtn.addEventListener('click', () => {
+        if (selectedOtherId) {
+            const dog = otherDogsMap.get(selectedOtherId);
+            alert(`好友申请已发送给 ${dog.name} (模拟联机)`);
+        }
+    });
+    playBtn.addEventListener('click', () => {
+        if (selectedOtherId) {
+            const dog = otherDogsMap.get(selectedOtherId);
+            alert(`你和 ${dog.name} 一起玩球 🎾`);
+        }
+    });
+
+    // 绘制循环
+    function drawBackground() {
+        ctx.fillStyle = '#86b392'; ctx.fillRect(0, 0, width, height);
+        for (let i = 0; i < 30; i++) { 
+            ctx.beginPath(); 
+            ctx.moveTo(30 + i*35, 400); 
+            ctx.lineTo(20 + i*35, 350); 
+            ctx.lineTo(40 + i*35, 350); 
+            ctx.fillStyle = '#5d946b'; 
+            ctx.fill(); 
+        }
+        ctx.fillStyle = '#c49a6c'; 
+        ctx.fillRect(60, 200, 110, 110);
+        ctx.fillStyle = '#b03a2e'; 
+        ctx.beginPath(); 
+        ctx.moveTo(40, 200); 
+        ctx.lineTo(115, 140); 
+        ctx.lineTo(190, 200); 
+        ctx.closePath(); 
+        ctx.fill();
+        ctx.fillStyle = '#e8c378'; 
+        ctx.fillRect(100, 250, 30, 40);
+        for (let f = 0; f < 8; f++) { 
+            ctx.beginPath(); 
+            ctx.arc(750 + f*20, 380 + (f%2)*15, 8, 0, 2*Math.PI); 
+            ctx.fillStyle = '#f7b2b2'; 
+            ctx.fill(); 
+            ctx.fillStyle = '#f5ed6a'; 
+            ctx.beginPath(); 
+            ctx.arc(750 + f*20, 380 + (f%2)*15, 4, 0, 2*Math.PI); 
+            ctx.fill(); 
+        }
+    }
+
+    function drawDog(ctx, x, y, dogData, name, imageElement, isPlayer = false) {
+        const sizeBase = 18;
+        const r = sizeBase * (dogData.sizeMultiplier || 1.0);
+        if (imageElement) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, 2*Math.PI);
+            ctx.clip();
+            ctx.drawImage(imageElement, x - r, y - r, r*2, r*2);
+            ctx.restore();
+            ctx.strokeStyle = '#3b5e4a';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(x, y, r, 0, 2*Math.PI);
+            ctx.stroke();
+        } else {
+            ctx.beginPath(); 
+            ctx.arc(x, y, r, 0, 2*Math.PI); 
+            ctx.fillStyle = '#8B5A2B'; 
+            ctx.fill(); 
+            ctx.strokeStyle = '#3b5e4a'; 
+            ctx.stroke();
+        }
+        ctx.font = 'bold 14px "Segoe UI"';
+        ctx.fillStyle = '#1d3429';
+        ctx.fillText(name, x - 30, y - r - 12);
+        if (isPlayer) { 
+            ctx.fillStyle = '#cc7b2b'; 
+            ctx.font = 'bold 16px sans-serif'; 
+            ctx.fillText('⭐ 我', x - 20, y - r - 32); 
+        }
+    }
+
+    function updateAndDraw() {
+        const speed = 2.5;
+        let dx = player.targetX - player.x, dy = player.targetY - player.y;
+        let dist = Math.hypot(dx, dy);
+        if (dist > 1) { 
+            player.x += (dx / dist) * Math.min(speed, dist); 
+            player.y += (dy / dist) * Math.min(speed, dist); 
+        } else { 
+            player.x = player.targetX; 
+            player.y = player.targetY; 
+        }
+
+        drawBackground();
+
+        for (let [id, dog] of otherDogsMap.entries()) {
+            let img = dog.dog.imageElement || null;
+            drawDog(ctx, dog.x, dog.y, dog.dog, dog.name, img, false);
+            if (id === selectedOtherId) {
+                ctx.beginPath(); 
+                ctx.arc(dog.x, dog.y, 22 * (dog.dog.sizeMultiplier||1), 0, 2*Math.PI); 
+                ctx.strokeStyle = '#f5d742'; 
+                ctx.lineWidth = 5; 
+                ctx.stroke();
+            }
+        }
+
+        if (myDogImage) {
+            drawDog(ctx, player.x, player.y, player.dog, '我', myDogImage, true);
+        } else {
+            ctx.beginPath(); 
+            ctx.arc(player.x, player.y, 18, 0, 2*Math.PI); 
+            ctx.fillStyle = '#aaa'; 
+            ctx.fill(); 
+            ctx.strokeStyle = '#3b5e4a'; 
+            ctx.stroke();
+            ctx.fillStyle = '#1d3429'; 
+            ctx.fillText('我(先绘图)', player.x-30, player.y-30);
+        }
+
+        onlineCountSpan.innerText = otherDogsMap.size + 1;
+        requestAnimationFrame(updateAndDraw);
+    }
+    updateAndDraw();
+
+    // 如果没有保存的图像，自动画一个默认示例并保存
+    if (!myDogImageBase64) {
+        paintCtx.clearRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+        paintCtx.fillStyle = '#8B5A2B';
+        paintCtx.beginPath(); 
+        paintCtx.arc(32,32,25,0,2*Math.PI); 
+        paintCtx.fill();
+        paintCtx.fillStyle = 'white';
+        paintCtx.beginPath(); 
+        paintCtx.arc(22,25,5,0,2*Math.PI); 
+        paintCtx.fill();
+        paintCtx.beginPath(); 
+        paintCtx.arc(42,25,5,0,2*Math.PI); 
+        paintCtx.fill();
+        paintCtx.fillStyle = '#000';
+        paintCtx.beginPath(); 
+        paintCtx.arc(22,25,2,0,2*Math.PI); 
+        paintCtx.fill();
+        paintCtx.beginPath(); 
+        paintCtx.arc(42,25,2,0,2*Math.PI); 
+        paintCtx.fill();
+        paintCtx.strokeStyle = '#888';
+        paintCtx.lineWidth = 1;
+        paintCtx.setLineDash([2, 2]);
+        paintCtx.strokeRect(0, 0, PAINT_SIZE, PAINT_SIZE);
+        paintCtx.setLineDash([]);
+        setTimeout(() => {
+            document.getElementById('saveDogBtn').click();
+        }, 500);
+    }
+})();
+</script>
+</body>
+</html>
